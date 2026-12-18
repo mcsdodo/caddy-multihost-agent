@@ -22,6 +22,7 @@ DOCKER_PROXY_URL = os.getenv("DOCKER_PROXY_URL", "")  # Docker API proxy URL (e.
 # Recovery mechanism configuration
 HEALTH_CHECK_INTERVAL = int(os.getenv("HEALTH_CHECK_INTERVAL", "5"))    # seconds, 0 to disable
 RESYNC_INTERVAL = int(os.getenv("RESYNC_INTERVAL", "300"))              # seconds, 0 to disable
+PUSH_TIMEOUT = 30  # seconds. Without one, a push into a dead link holds sync_lock forever
 
 # Logging configuration
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()  # DEBUG, INFO, WARNING, ERROR
@@ -939,6 +940,8 @@ def push_to_caddy(routes, global_settings=None, tls_dns_policies=None, layer4_ro
     """Push routes to Caddy server based on mode.
     Phase 2: Apply global settings and TLS DNS policies if provided.
     Phase 3: Layer4 (TCP/UDP) routes support.
+
+    Returns True if Caddy accepted the config, False if not.
     """
     target_url = CADDY_URL
 
@@ -954,8 +957,11 @@ def push_to_caddy(routes, global_settings=None, tls_dns_policies=None, layer4_ro
     if CADDY_API_TOKEN:
         headers["Authorization"] = f"Bearer {CADDY_API_TOKEN}"
 
-    # Load local config
+    # Load the live config
     config = load_local_config()
+    if config is None:
+        logger.warning("⏸️ Push skipped: Caddy config is not readable. Will retry.")
+        return False
 
     # Ensure admin section is always present and accessible
     if "admin" not in config:
@@ -1117,13 +1123,15 @@ def push_to_caddy(routes, global_settings=None, tls_dns_policies=None, layer4_ro
     # Save updated config
     save_local_config(config)
 
+    accepted = False
     try:
         host_ip = get_effective_host_ip()
         mode_desc = f"remote (HOST_IP={host_ip})" if host_ip else "local"
         logger.info(f"Pushing config to {target_url} [Mode: {mode_desc}]")
         logger.debug(f"Full config being pushed: {json.dumps(config)}")
-        response = requests.post(f"{target_url}/load", json=config, headers=headers)
+        response = requests.post(f"{target_url}/load", json=config, headers=headers, timeout=PUSH_TIMEOUT)
         if response.status_code == 200:
+            accepted = True
             logger.info(f"✅ Caddy config updated successfully [Agent: {AGENT_ID}]")
         else:
             logger.error(f"❌ Caddy update failed: {response.status_code} - {response.text}")
@@ -1133,6 +1141,7 @@ def push_to_caddy(routes, global_settings=None, tls_dns_policies=None, layer4_ro
 
     # Add a short delay to avoid hammering the Caddy API
     time.sleep(2)
+    return accepted
 
 def apply_global_settings(config, server_name, global_settings):
     """Apply global settings to Caddy server configuration.
@@ -1269,36 +1278,34 @@ def apply_tls_dns_policies(config, tls_dns_policies):
         logger.info(f"TLS policies ordered: {len(specific_policies)} specific first, {len(catch_all_policies)} catch-all last")
 
 def load_local_config():
-    """Load local config or fetch from Caddy server"""
-    # Always try to fetch current config from Caddy first to preserve routes from all agents
-    target_url = CADDY_URL
+    """Fetch the live config from Caddy, the only base for a push.
+
+    Returns None if Caddy could not be read. There is no fallback on purpose:
+    /load replaces the WHOLE config, and this agent owns only its own routes.
+    A push built on anything but the live config deletes what other owners put
+    there - their routes, the TLS app, the server options - and nothing puts
+    the TLS app back.
+    """
     try:
         headers = {}
         if CADDY_API_TOKEN:
             headers["Authorization"] = f"Bearer {CADDY_API_TOKEN}"
 
-        response = requests.get(f"{target_url}/config/", headers=headers, timeout=5)
-        if response.status_code == 200:
-            config = response.json()
-            # Handle empty/null config from Caddy (fresh start)
-            if config is None or config == {}:
-                logger.info("📥 Caddy returned empty config, using defaults")
-            else:
-                logger.info("📥 Fetched existing config from Caddy")
-                return config
+        response = requests.get(f"{CADDY_URL}/config/", headers=headers, timeout=5)
+        if response.status_code != 200:
+            logger.warning(f"Could not fetch existing config from Caddy: HTTP {response.status_code}")
+            return None
+        config = response.json()
     except Exception as e:
         logger.warning(f"Could not fetch existing config from Caddy: {e}")
+        return None
 
-    # Fallback: try to load cached config if fetch failed
-    if os.path.exists("caddy-output.json"):
-        try:
-            with open("caddy-output.json", "r") as f:
-                logger.info("📥 Using cached Caddy config (fetch failed)")
-                return json.load(f)
-        except Exception as e:
-            logger.error(f"❌ Failed to load cached Caddy config: {e}")
+    if config:
+        logger.info("📥 Fetched existing config from Caddy")
+        return config
 
-    # Return a new config structure with admin preserved
+    # Caddy itself says that it has no config (fresh start)
+    logger.info("📥 Caddy returned empty config, using defaults")
     return {
         "admin": {
             "listen": "0.0.0.0:2019"
@@ -1316,6 +1323,7 @@ def load_local_config():
     }
 
 def save_local_config(config):
+    """Write the config that we push to a file, for debugging. Never read back."""
     try:
         with open("caddy-output.json", "w") as f:
             json.dump(config, f, indent=2)
@@ -1389,10 +1397,22 @@ def merge_routes(local_routes, new_routes):
 
     return specific_routes + wildcard_routes
 
+# A sync reads the whole config, changes it, and writes it back, so two at the
+# same time can undo each other. Reentrant, because safe_sync() holds it too.
+sync_lock = threading.RLock()
+
+# True while the last sync did not reach Caddy. A changed label keeps its route
+# ID, so routes_need_sync() cannot see from the IDs that the change is missing.
+sync_pending = False
+
 def sync_config():
-    logger.info("🔄 Syncing config...")
-    routes, global_settings, tls_dns_policies, layer4_routes = get_caddy_routes()
-    push_to_caddy(routes, global_settings, tls_dns_policies, layer4_routes)
+    """Push our routes to Caddy. The only entry point that may push."""
+    global sync_pending
+    with sync_lock:
+        logger.info("🔄 Syncing config...")
+        sync_pending = True
+        routes, global_settings, tls_dns_policies, layer4_routes = get_caddy_routes()
+        sync_pending = not push_to_caddy(routes, global_settings, tls_dns_policies, layer4_routes)
 
 # =============================================================================
 # Route Recovery Mechanism
@@ -1401,7 +1421,6 @@ def sync_config():
 
 # Shared state for recovery threads
 last_sync_time = 0
-sync_lock = threading.Lock()
 
 def get_our_route_ids():
     """Get the IDs of our routes currently in Caddy (HTTP + Layer4).
@@ -1464,8 +1483,8 @@ def routes_need_sync():
     sets the same size, and a count check then reads that as "in sync" and stops
     pushing - so a route that dropped out during a redeploy never comes back.
 
-    Only a MISSING route asks for a sync. A stale route on its own does not:
-    a port-based or Layer4 server whose container is gone is never merged, so
+    Only a MISSING route, or a sync that did not reach Caddy, asks for a sync.
+    A stale route on its own does not: a port-based or Layer4 server whose container is gone is never merged, so
     treating it as a reason to push would repeat that push forever. The next
     sync prunes the orphans it can reach.
 
@@ -1479,10 +1498,10 @@ def routes_need_sync():
         return None  # Can't determine, Docker error
     missing = expected - current
     stale = current - expected
-    need_sync = bool(missing)
+    need_sync = bool(missing) or sync_pending
     logger.debug(
         f"Route check: missing={sorted(missing)}, "
-        f"stale={sorted(stale)}, need_sync={need_sync}"
+        f"stale={sorted(stale)}, pending={sync_pending}, need_sync={need_sync}"
     )
     return need_sync
 
@@ -1521,7 +1540,7 @@ def health_check_loop():
 
         consecutive_failures = 0  # Reset on success
         if need_sync:
-            logger.info("🏥 Routes missing, resyncing...")
+            logger.info("🏥 Routes missing or last sync failed, resyncing...")
             safe_sync()
         else:
             logger.debug("🏥 Health check: routes OK")
@@ -1536,7 +1555,7 @@ def periodic_resync_loop():
             logger.info("⏰ Periodic check: API unreachable, forcing sync...")
             safe_sync()
         elif need_sync:
-            logger.info("⏰ Periodic check: routes missing, resyncing...")
+            logger.info("⏰ Periodic check: routes missing or last sync failed, resyncing...")
             safe_sync()
         else:
             logger.debug("⏰ Periodic check: routes OK")

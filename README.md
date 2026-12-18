@@ -238,6 +238,8 @@ When Caddy restarts, routes are lost. Agents automatically recover:
 2. **Periodic resync** (every 5 min) - fallback for network issues
 3. **Exponential backoff** - reduces load when Caddy is unreachable
 
+A push replaces the whole Caddy config, so an agent pushes only on top of the live config that it just read. If it cannot read that config, it does not push. It keeps the sync as due and tries again when Caddy answers. `caddy-output.json` in the container is a debug copy of the last push; the agent never reads it.
+
 ## Troubleshooting
 
 ### Routes not appearing

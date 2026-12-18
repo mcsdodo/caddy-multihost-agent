@@ -1248,6 +1248,249 @@ def _push_and_capture(module, local_config, routes):
 
 
 # =============================================================================
+# DROPOUT TESTS - a lost connection must never damage the Caddy config
+# =============================================================================
+
+FULL_CONFIG = {
+    "admin": {"listen": "0.0.0.0:2019"},
+    "apps": {
+        "http": {"servers": {"srv0": {
+            "listen": [":443"],
+            "routes": [{"@id": "static_entry", "handle": []}],
+        }}},
+        "tls": {"automation": {"policies": [{"subjects": ["*.example.com"]}]}},
+    },
+}
+
+OUR_ROUTE = {
+    "@id": "media_app",
+    "handle": [],
+    "match": [{"host": ["app.example.com"]}],
+}
+
+
+class FakeCaddy:
+    """A real HTTP server with the two admin endpoints that the agent uses"""
+
+    def __init__(self, config, get_status=200, load_status=200):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        self.config = config
+        self.get_status = get_status
+        self.load_status = load_status
+        self.loads = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _answer(self, status, body):
+                data = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                # /config/a/b answers with config["a"]["b"], or null, like Caddy
+                value = fake.config
+                for key in self.path.removeprefix("/config").strip("/").split("/"):
+                    if key:
+                        value = (value or {}).get(key)
+                self._answer(fake.get_status, value)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                fake.loads.append(json.loads(body))
+                if fake.load_status == 200:
+                    fake.config = fake.loads[-1]
+                self._answer(fake.load_status, {})
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _agent_for(caddy_url):
+    """The real agent, with one container route and no waits"""
+    import time
+    import types
+
+    m = load_agent_module()
+    m.AGENT_ID = "media"
+    m.CADDY_URL = caddy_url
+    m.get_effective_host_ip = lambda: None
+    m.get_caddy_routes = lambda: ([dict(OUR_ROUTE)], {}, [], [])
+    m.time = types.SimpleNamespace(sleep=lambda seconds: None, time=time.time)
+    return m
+
+
+class DropoutTests:
+    """A fetch that fails must not be followed by a push of something else"""
+
+    @staticmethod
+    def test_no_push_when_the_config_cannot_be_read():
+        """Test: no readable config means no push, not a push of a bare default
+
+        Production, 2026-12-18: the link came back between the failed GET and
+        the POST, and the bare default replaced the config with its TLS app.
+        """
+        with FakeCaddy(FULL_CONFIG, get_status=503) as caddy:
+            _agent_for(caddy.url).sync_config()
+            assert caddy.loads == [], caddy.loads
+        print("[PASS] test_no_push_when_the_config_cannot_be_read")
+
+    @staticmethod
+    def test_no_push_of_an_old_copy_when_the_config_cannot_be_read():
+        """Test: the local copy of an earlier push is never sent to Caddy"""
+        with FakeCaddy(FULL_CONFIG) as caddy:
+            m = _agent_for(caddy.url)
+            m.sync_config()
+            caddy.loads.clear()
+            caddy.get_status = 503
+            m.sync_config()
+            assert caddy.loads == [], caddy.loads
+        print("[PASS] test_no_push_of_an_old_copy_when_the_config_cannot_be_read")
+
+    @staticmethod
+    def test_push_keeps_the_parts_that_the_agent_does_not_own():
+        """Test: a normal sync adds our route and keeps TLS and static routes"""
+        with FakeCaddy(FULL_CONFIG) as caddy:
+            _agent_for(caddy.url).sync_config()
+            assert caddy.config["apps"]["tls"] == FULL_CONFIG["apps"]["tls"]
+            ids = [r["@id"] for r in caddy.config["apps"]["http"]["servers"]["srv0"]["routes"]]
+            assert sorted(ids) == ["media_app", "static_entry"], ids
+        print("[PASS] test_push_keeps_the_parts_that_the_agent_does_not_own")
+
+    @staticmethod
+    def test_push_to_a_caddy_that_has_no_config():
+        """Test: an empty config that Caddy itself reports is still filled"""
+        with FakeCaddy(None) as caddy:
+            _agent_for(caddy.url).sync_config()
+            assert len(caddy.loads) == 1, caddy.loads
+        print("[PASS] test_push_to_a_caddy_that_has_no_config")
+
+    @staticmethod
+    def test_skipped_sync_runs_again_after_the_dropout():
+        """Test: a skipped sync stays due, even if no route ID is missing"""
+        with FakeCaddy(FULL_CONFIG) as caddy:
+            m = _agent_for(caddy.url)
+            m.sync_config()
+            assert m.routes_need_sync() is False
+            caddy.get_status = 503
+            m.sync_config()
+            caddy.get_status = 200
+            assert m.routes_need_sync() is True
+            m.sync_config()
+            assert m.routes_need_sync() is False
+        print("[PASS] test_skipped_sync_runs_again_after_the_dropout")
+
+    @staticmethod
+    def test_refused_push_runs_again():
+        """Test: a push that Caddy did not accept stays due"""
+        with FakeCaddy(FULL_CONFIG) as caddy:
+            m = _agent_for(caddy.url)
+            m.sync_config()
+            caddy.load_status = 500
+            m.sync_config()
+            assert m.routes_need_sync() is True
+        print("[PASS] test_refused_push_runs_again")
+
+    @staticmethod
+    def test_syncs_never_overlap():
+        """Test: a Docker event and a health check cannot sync at the same time"""
+        import threading
+        import time
+
+        m = _agent_for("http://127.0.0.1:1")
+        running = []
+        most = []
+
+        def slow_push(*args):
+            running.append(1)
+            most.append(len(running))
+            time.sleep(0.05)
+            running.pop()
+            return True
+
+        m.push_to_caddy = slow_push
+        threads = [threading.Thread(target=f) for f in (m.sync_config, m.safe_sync, m.sync_config)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert not any(t.is_alive() for t in threads), "deadlock"
+        assert len(most) == 3 and max(most) == 1, most
+        print("[PASS] test_syncs_never_overlap")
+
+    @staticmethod
+    def test_push_has_a_timeout():
+        """Test: a push into a dead link ends, so it cannot hold the lock forever"""
+        with FakeCaddy(FULL_CONFIG) as caddy:
+            m = _agent_for(caddy.url)
+            seen = {}
+            real_post = m.requests.post
+
+            def post(*args, **kwargs):
+                seen.update(kwargs)
+                return real_post(*args, **kwargs)
+
+            m.requests.post = post
+            try:
+                m.sync_config()
+            finally:
+                m.requests.post = real_post
+            assert seen.get("timeout"), "requests.post has no timeout"
+        print("[PASS] test_push_has_a_timeout")
+
+    @staticmethod
+    def run_all():
+        """Run all dropout tests in a temporary folder (the agent writes a file)"""
+        import tempfile
+
+        print("=" * 60)
+        print("DROPOUT TESTS")
+        print("=" * 60)
+
+        tests = [
+            DropoutTests.test_no_push_when_the_config_cannot_be_read,
+            DropoutTests.test_no_push_of_an_old_copy_when_the_config_cannot_be_read,
+            DropoutTests.test_push_keeps_the_parts_that_the_agent_does_not_own,
+            DropoutTests.test_push_to_a_caddy_that_has_no_config,
+            DropoutTests.test_skipped_sync_runs_again_after_the_dropout,
+            DropoutTests.test_refused_push_runs_again,
+            DropoutTests.test_syncs_never_overlap,
+            DropoutTests.test_push_has_a_timeout,
+        ]
+
+        passed = 0
+        start_dir = os.getcwd()
+        for test in tests:
+            with tempfile.TemporaryDirectory() as folder:
+                os.chdir(folder)
+                try:
+                    test()
+                    passed += 1
+                except Exception as e:
+                    print(f"[FAIL] {test.__name__}: {type(e).__name__}: {str(e)[:200]}")
+                finally:
+                    os.chdir(start_dir)
+
+        print(f"\nPassed: {passed}/{len(tests)}")
+        return passed == len(tests)
+
+
+# =============================================================================
 # MAIN
 # =============================================================================
 
@@ -1257,7 +1500,7 @@ def main():
     parser.add_argument("--integration", action="store_true", help="Run integration tests only")
     parser.add_argument("--server-mode", action="store_true", help="Run server mode tests only")
     parser.add_argument("--config", action="store_true", help="Run config tests only")
-    parser.add_argument("--sync", action="store_true", help="Run sync decision tests only")
+    parser.add_argument("--sync", action="store_true", help="Run sync decision and dropout tests only")
     parser.add_argument("--snippet-api", action="store_true", help="Run snippet API tests only")
     args = parser.parse_args()
 
@@ -1286,6 +1529,8 @@ def main():
 
     if run_sync:
         results.append(("Sync Decision Tests", SyncDecisionTests.run_all()))
+        print()
+        results.append(("Dropout Tests", DropoutTests.run_all()))
         print()
 
     if run_integration:
