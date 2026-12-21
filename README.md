@@ -242,6 +242,12 @@ A push replaces the whole Caddy config, so an agent pushes only on top of the li
 
 ## Troubleshooting
 
+### What the agent logs
+
+At `LOG_LEVEL=INFO`, the agent logs the full route list, with each resolved upstream, on each sync: at startup and when a container starts or stops. Between syncs, the health check logs only what changed. A line that no longer applies is logged as `No longer: ...`. A warning or an error that persists is logged again each hour.
+
+`LOG_LEVEL=DEBUG` logs the full trace on each health check. With many routes that is several lines per second, so set it back after use.
+
 ### Routes not appearing
 
 ```bash

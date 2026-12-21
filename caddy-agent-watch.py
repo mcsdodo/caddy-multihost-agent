@@ -9,6 +9,8 @@ import sys
 import time
 import socket
 import copy
+import re
+from contextlib import contextmanager
 
 # Configuration - Simplified model
 CADDY_URL = os.getenv("CADDY_URL", "http://localhost:2019")
@@ -49,6 +51,72 @@ client = docker.DockerClient(base_url=_docker_base_url)
 log_level = getattr(logging, LOG_LEVEL, logging.INFO)
 logging.basicConfig(level=log_level, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+# =============================================================================
+# Route log: log route details when they change
+#
+# The health check parses all container labels every few seconds, with the same
+# code as a sync. Without this, each check logs the full route list again.
+# =============================================================================
+
+LOG_REMINDER_INTERVAL = 3600  # seconds between repeats of a warning that persists
+
+_route_log_local = threading.local()  # .records is a list while a parse runs in this thread
+_route_log_lock = threading.Lock()
+_route_log_known = {}  # (level, text) -> (message, time of the last log)
+
+def route_log_filter(record):
+    """Hold back the lines of a parse. route_log() decides which ones to log."""
+    records = getattr(_route_log_local, "records", None)
+    if records is None or getattr(record, "one_off", False):
+        return True
+    records.append(record)
+    return False
+
+logger.addFilter(route_log_filter)
+
+@contextmanager
+def route_log(full=False):
+    """Log what a parse reports: all of it (full), or only what changed.
+
+    A line that is gone is logged as "No longer: ...". A warning or an error
+    that persists is repeated each LOG_REMINDER_INTERVAL. At LOG_LEVEL=DEBUG
+    this does nothing, so each check logs its full trace.
+    """
+    if logger.isEnabledFor(logging.DEBUG):
+        yield
+        return
+
+    records = _route_log_local.records = []
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        _route_log_local.records = None
+        _log_route_records(records, full, completed)
+
+def _log_route_records(records, full, completed):
+    now = time.time()
+    with _route_log_lock:
+        seen = set()
+        for record in records:
+            message = record.getMessage()
+            # An exception text can hold an object address, which is always new
+            key = (record.levelno, re.sub(r"0x[0-9a-fA-F]+", "0x", message))
+            known = _route_log_known.get(key)
+            due = (known is None or
+                   (record.levelno >= logging.WARNING and now - known[1] >= LOG_REMINDER_INTERVAL))
+            if full or (due and key not in seen):
+                logger.handle(record)
+                _route_log_known[key] = (message, now)
+            seen.add(key)
+
+        # A parse that failed half way does not show which lines are gone
+        if completed:
+            for key in [k for k in _route_log_known if k not in seen]:
+                message, _ = _route_log_known.pop(key)
+                logger.info(f"No longer: {message}")
 
 def detect_host_ip():
     """Auto-detect host IP address"""
@@ -369,9 +437,12 @@ def fetch_remote_snippets():
         try:
             response = requests.get(f"{source}/snippets", timeout=5)
             if response.ok:
-                _snippet_cache = response.json()
+                fetched = response.json()
+                # one_off: an event, not a state that route_log() can compare
+                logger.log(logging.INFO if fetched != _snippet_cache else logging.DEBUG,
+                           f"Fetched {len(fetched)} snippets from {source}", extra={"one_off": True})
+                _snippet_cache = fetched
                 _snippet_cache_time = time.time()
-                logger.info(f"Fetched {len(_snippet_cache)} snippets from {source}")
                 return _snippet_cache
             else:
                 logger.warning(f"Failed to fetch snippets from {source}: HTTP {response.status_code}")
@@ -1037,9 +1108,9 @@ def push_to_caddy(routes, global_settings=None, tls_dns_policies=None, layer4_ro
         apply_global_settings(config, https_server, global_settings)
 
     # Phase 2: Apply TLS DNS policies
-    logger.info(f"DEBUG: tls_dns_policies count: {len(tls_dns_policies) if tls_dns_policies else 0}")
+    logger.debug(f"tls_dns_policies count: {len(tls_dns_policies) if tls_dns_policies else 0}")
     if tls_dns_policies:
-        logger.info(f"DEBUG: Calling apply_tls_dns_policies with {len(tls_dns_policies)} policies")
+        logger.debug(f"Calling apply_tls_dns_policies with {len(tls_dns_policies)} policies")
         apply_tls_dns_policies(config, tls_dns_policies)
 
     # Merge our routes into each server exactly once.
@@ -1410,8 +1481,10 @@ def sync_config():
     global sync_pending
     with sync_lock:
         logger.info("🔄 Syncing config...")
-        sync_pending = True
-        routes, global_settings, tls_dns_policies, layer4_routes = get_caddy_routes()
+        # The full route list belongs in the log of a sync, but not of each retry
+        with route_log(full=not sync_pending):
+            sync_pending = True
+            routes, global_settings, tls_dns_policies, layer4_routes = get_caddy_routes()
         sync_pending = not push_to_caddy(routes, global_settings, tls_dns_policies, layer4_routes)
 
 # =============================================================================
@@ -1422,12 +1495,16 @@ def sync_config():
 # Shared state for recovery threads
 last_sync_time = 0
 
+# Why the last route check could not decide, for the health check warning
+check_error = ""
+
 def get_our_route_ids():
     """Get the IDs of our routes currently in Caddy (HTTP + Layer4).
 
     Returns None if Caddy could not be read, which is not the same as "we own
     no routes".
     """
+    global check_error
     try:
         headers = {}
         if CADDY_API_TOKEN:
@@ -1457,7 +1534,7 @@ def get_our_route_ids():
         logger.debug(f"Found {len(our_route_ids)} routes in Caddy for agent {AGENT_ID}: {sorted(our_route_ids)}")
         return our_route_ids
     except Exception as e:
-        logger.debug(f"Error reading our routes from Caddy: {e}")
+        check_error = f"cannot read routes from Caddy: {e}"
         return None  # Error state
 
 def get_expected_route_ids():
@@ -1466,14 +1543,16 @@ def get_expected_route_ids():
     Returns None if the containers could not be read. Returning an empty set
     there would read as "we expect no routes" and prune every live route.
     """
+    global check_error
     try:
-        routes, _, _, layer4_routes = get_caddy_routes()
+        with route_log():
+            routes, _, _, layer4_routes = get_caddy_routes()
         route_ids = set(r.get("@id", "unknown") for r in routes)
         route_ids.update(f"L4:{r.get('_server_name')}" for r in layer4_routes)
         logger.debug(f"Expected {len(route_ids)} routes from Docker: {sorted(route_ids)}")
         return route_ids
     except Exception as e:
-        logger.debug(f"Error getting expected routes: {e}")
+        check_error = f"cannot get expected routes from Docker: {e}"
         return None
 
 def routes_need_sync():
@@ -1535,9 +1614,11 @@ def health_check_loop():
         need_sync = routes_need_sync()
         if need_sync is None:
             consecutive_failures += 1
-            logger.warning(f"🏥 Health check: Caddy API unreachable (failure #{consecutive_failures})")
+            logger.warning(f"🏥 Health check failed (#{consecutive_failures}): {check_error}")
             continue
 
+        if consecutive_failures > 0:
+            logger.info(f"🏥 Health check works again after {consecutive_failures} failure(s)")
         consecutive_failures = 0  # Reset on success
         if need_sync:
             logger.info("🏥 Routes missing or last sync failed, resyncing...")
@@ -1552,7 +1633,7 @@ def periodic_resync_loop():
 
         need_sync = routes_need_sync()
         if need_sync is None:
-            logger.info("⏰ Periodic check: API unreachable, forcing sync...")
+            logger.info(f"⏰ Periodic check failed, forcing sync: {check_error}")
             safe_sync()
         elif need_sync:
             logger.info("⏰ Periodic check: routes missing or last sync failed, resyncing...")
@@ -1589,9 +1670,9 @@ def start_snippet_api():
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     # Get current snippets from Docker labels
-                    logger.info("Snippet API: Fetching snippets from all containers...")
+                    logger.debug("Snippet API: Fetching snippets from all containers...")
                     _, current_snippets = parse_globals_and_snippets_from_all_containers()
-                    logger.info(f"Snippet API: Found {len(current_snippets)} snippets: {list(current_snippets.keys())}")
+                    logger.debug(f"Snippet API: Found {len(current_snippets)} snippets: {list(current_snippets.keys())}")
                     self.wfile.write(json.dumps(current_snippets).encode())
                 except Exception as e:
                     logger.error(f"Error serving snippets: {e}")

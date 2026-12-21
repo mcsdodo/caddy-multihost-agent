@@ -1490,6 +1490,222 @@ class DropoutTests:
         return passed == len(tests)
 
 
+class _FakeContainer:
+    """A container with one route on a published port"""
+
+    def __init__(self, name, host_port="8080"):
+        self.name = name
+        self.host_port = host_port
+
+    @property
+    def attrs(self):
+        ports = {"80/tcp": [{"HostPort": self.host_port}] if self.host_port else None}
+        return {
+            "Config": {"Labels": {"caddy": f"{self.name}.lan", "caddy.reverse_proxy": "{{upstreams 80}}"}},
+            "HostConfig": {"NetworkMode": "bridge"},
+            "NetworkSettings": {"Ports": ports},
+        }
+
+
+def _logging_agent(containers, level="INFO"):
+    """The real agent and parser. Returns the module and its list of log lines"""
+    import logging
+
+    m = load_agent_module()
+    m.AGENT_ID = "media"
+    m.get_effective_host_ip = lambda: "10.0.0.1"
+    m.client.containers.list = lambda *a, **kw: list(containers)
+    m.push_to_caddy = lambda *args: True
+
+    lines = []
+
+    class _ListHandler(logging.Handler):
+        def emit(self, record):
+            lines.append(f"{record.levelname} {record.getMessage()}")
+
+    m.logger = logging.Logger("agent-under-test", getattr(logging, level))
+    m.logger.addHandler(_ListHandler())
+    m.logger.addFilter(m.route_log_filter)
+    return m, lines
+
+
+class LogTests:
+    """Route details are logged when they change, not on each health check"""
+
+    @staticmethod
+    def test_unchanged_check_logs_nothing():
+        """Test: a sync logs the route, and later checks add no line"""
+        m, lines = _logging_agent([_FakeContainer("app")])
+        m.sync_config()
+        assert any("10.0.0.1:8080" in l for l in lines), lines
+        lines.clear()
+        for _ in range(10):
+            assert m.get_expected_route_ids() == {"media_app"}
+        assert lines == [], lines
+        print("[PASS] test_unchanged_check_logs_nothing")
+
+    @staticmethod
+    def test_each_sync_logs_the_full_list():
+        """Test: a sync logs every route, also when nothing changed"""
+        m, lines = _logging_agent([_FakeContainer("app"), _FakeContainer("web", "9090")])
+        m.sync_config()
+        first = list(lines)
+        lines.clear()
+        m.sync_config()
+        assert lines == first and len(first) >= 4, lines
+        print("[PASS] test_each_sync_logs_the_full_list")
+
+    @staticmethod
+    def test_retry_of_a_failed_sync_does_not_repeat_the_list():
+        """Test: Caddy down for an hour must not log the list every few seconds"""
+        m, lines = _logging_agent([_FakeContainer("app")])
+        m.push_to_caddy = lambda *args: False
+        m.sync_config()
+        lines.clear()
+        m.sync_config()
+        assert not any("Resolved" in l for l in lines), lines
+        assert any("Syncing config" in l for l in lines), lines
+        print("[PASS] test_retry_of_a_failed_sync_does_not_repeat_the_list")
+
+    @staticmethod
+    def test_check_logs_a_change_once():
+        """Test: a check logs the new and the old upstream, and no other route"""
+        app = _FakeContainer("app")
+        m, lines = _logging_agent([app, _FakeContainer("web", "9090")])
+        m.sync_config()
+        lines.clear()
+        app.host_port = "8081"
+        m.get_expected_route_ids()
+        assert len(lines) == 2, lines
+        assert "10.0.0.1:8081" in lines[0], lines
+        assert "No longer:" in lines[1] and "10.0.0.1:8080" in lines[1], lines
+        lines.clear()
+        m.get_expected_route_ids()
+        assert lines == [], lines
+        print("[PASS] test_check_logs_a_change_once")
+
+    @staticmethod
+    def test_check_logs_a_route_that_vanished():
+        """Test: a vanished route drives no sync, so the check must log it"""
+        containers = [_FakeContainer("app"), _FakeContainer("web", "9090")]
+        m, lines = _logging_agent(containers)
+        m.sync_config()
+        lines.clear()
+        containers.pop()
+        m.get_expected_route_ids()
+        assert lines and all("No longer:" in l and "web.lan" in l for l in lines), lines
+        print("[PASS] test_check_logs_a_route_that_vanished")
+
+    @staticmethod
+    def test_repeated_error_is_logged_once_then_each_hour():
+        """Test: a port that is not published is an error on start, hourly, and on clear"""
+        import time
+        import types
+
+        app = _FakeContainer("app", host_port=None)
+        m, lines = _logging_agent([app])
+        now = [time.time()]
+        m.time = types.SimpleNamespace(time=lambda: now[0], sleep=lambda s: None)
+        m.get_expected_route_ids()
+        assert any(l.startswith("ERROR") and "not published" in l for l in lines), lines
+        lines.clear()
+        m.get_expected_route_ids()
+        assert lines == [], lines
+        now[0] += m.LOG_REMINDER_INTERVAL
+        m.get_expected_route_ids()
+        assert any(l.startswith("ERROR") and "not published" in l for l in lines), lines
+        assert not any(l.startswith("INFO") for l in lines), lines
+        lines.clear()
+        app.host_port = "8080"
+        m.get_expected_route_ids()
+        assert any("No longer:" in l and "not published" in l for l in lines), lines
+        print("[PASS] test_repeated_error_is_logged_once_then_each_hour")
+
+    @staticmethod
+    def test_object_addresses_do_not_count_as_a_change():
+        """Test: requests puts a new object address in each error text"""
+        m, lines = _logging_agent([])
+        for address in ("0x7f01", "0x7f02"):
+            with m.route_log():
+                m.logger.warning(f"Failed to fetch: <HTTPConnection object at {address}>")
+        assert len(lines) == 1, lines
+        print("[PASS] test_object_addresses_do_not_count_as_a_change")
+
+    @staticmethod
+    def test_failed_parse_keeps_its_lines_and_the_known_routes():
+        """Test: a parse that fails half way logs its error, and no false 'No longer'"""
+        m, lines = _logging_agent([_FakeContainer("app")])
+        m.sync_config()
+        lines.clear()
+        try:
+            with m.route_log():
+                m.logger.error("half way")
+                raise RuntimeError("docker unreachable")
+        except RuntimeError:
+            pass
+        assert lines == ["ERROR half way"], lines
+        lines.clear()
+        m.get_expected_route_ids()
+        assert not any("Resolved" in l for l in lines), lines
+        print("[PASS] test_failed_parse_keeps_its_lines_and_the_known_routes")
+
+    @staticmethod
+    def test_debug_level_keeps_the_full_trace():
+        """Test: LOG_LEVEL=DEBUG logs every route on every check"""
+        m, lines = _logging_agent([_FakeContainer("app")], level="DEBUG")
+        for _ in range(3):
+            m.get_expected_route_ids()
+        assert sum("Resolved" in l for l in lines) == 3, lines
+        print("[PASS] test_debug_level_keeps_the_full_trace")
+
+    @staticmethod
+    def test_other_threads_are_not_held_back():
+        """Test: a line from another thread during a parse is logged at once"""
+        import threading
+
+        m, lines = _logging_agent([])
+        with m.route_log():
+            t = threading.Thread(target=lambda: m.logger.info("from outside"))
+            t.start()
+            t.join()
+            assert lines == ["INFO from outside"], lines
+        print("[PASS] test_other_threads_are_not_held_back")
+
+    @staticmethod
+    def test_failed_check_keeps_its_reason():
+        """Test: a Docker failure is not reported as a Caddy failure"""
+        m, lines = _logging_agent([])
+        m.get_our_route_ids = lambda: set()
+
+        def explode(*args, **kwargs):
+            raise RuntimeError("socket gone")
+
+        m.client.containers.list = explode
+        assert m.routes_need_sync() is None
+        assert "Docker" in m.check_error and "socket gone" in m.check_error, m.check_error
+        print("[PASS] test_failed_check_keeps_its_reason")
+
+    @staticmethod
+    def run_all():
+        """Run all log tests"""
+        print("=" * 60)
+        print("LOG TESTS")
+        print("=" * 60)
+
+        tests = [f for n, f in vars(LogTests).items() if n.startswith("test_")]
+        passed = 0
+        for test in tests:
+            test = getattr(test, "__func__", test)
+            try:
+                test()
+                passed += 1
+            except Exception as e:
+                print(f"[FAIL] {test.__name__}: {type(e).__name__}: {str(e)[:300]}")
+
+        print(f"\nPassed: {passed}/{len(tests)}")
+        return passed == len(tests)
+
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -1500,7 +1716,7 @@ def main():
     parser.add_argument("--integration", action="store_true", help="Run integration tests only")
     parser.add_argument("--server-mode", action="store_true", help="Run server mode tests only")
     parser.add_argument("--config", action="store_true", help="Run config tests only")
-    parser.add_argument("--sync", action="store_true", help="Run sync decision and dropout tests only")
+    parser.add_argument("--sync", action="store_true", help="Run sync decision, dropout and log tests only")
     parser.add_argument("--snippet-api", action="store_true", help="Run snippet API tests only")
     args = parser.parse_args()
 
@@ -1531,6 +1747,8 @@ def main():
         results.append(("Sync Decision Tests", SyncDecisionTests.run_all()))
         print()
         results.append(("Dropout Tests", DropoutTests.run_all()))
+        print()
+        results.append(("Log Tests", LogTests.run_all()))
         print()
 
     if run_integration:
